@@ -2,15 +2,21 @@ name: Sync Gist
 
 on:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# Never let a scheduled run and a manual run push at the same time.
+concurrency:
+  group: sync-gist
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -32,20 +38,41 @@ jobs:
 
           rm -rf /tmp/upstream-gist
 
-          git clone --quiet "$GIST_REPO" /tmp/upstream-gist
+          UPSTREAM_SHA="unavailable"
+          UPSTREAM_DATE_UTC="unavailable"
+          UPSTREAM_MESSAGE="unavailable"
 
-          cd /tmp/upstream-gist
+          # ----------------------------------------------------------
+          # 上游 Gist 还在：
+          #   正常读取上游信息、继续下面的比对
+          #
+          # 上游 Gist 被删 / 不可达：
+          #   不报错退出，进入保留模式：
+          #   /tmp/upstream-gist 里不会有目标文件，下面的比对会
+          #   走到「上游文件不存在」分支，而那个分支现在只保留
+          #   不删除，所以本地文件原样保留，heartbeat 照常执行。
+          #   作者跑路，绝不删我们自己的副本。
+          # ----------------------------------------------------------
+          if git clone --quiet "$GIST_REPO" /tmp/upstream-gist; then
 
-          UPSTREAM_SHA=$(git rev-parse HEAD)
-          UPSTREAM_DATE=$(git log -1 --format='%cI')
-          UPSTREAM_DATE_UTC=$(git log -1 --date=format:'%Y-%m-%d %H:%M:%S UTC' --format='%cd')
-          UPSTREAM_MESSAGE=$(git log -1 --format='%s')
+            cd /tmp/upstream-gist
 
-          echo "Upstream commit : $UPSTREAM_SHA"
-          echo "Upstream date   : $UPSTREAM_DATE_UTC"
-          echo "Upstream message: $UPSTREAM_MESSAGE"
+            UPSTREAM_SHA=$(git rev-parse HEAD)
+            UPSTREAM_DATE=$(git log -1 --format='%cI')
+            UPSTREAM_DATE_UTC=$(git log -1 --date=format:'%Y-%m-%d %H:%M:%S UTC' --format='%cd')
+            UPSTREAM_MESSAGE=$(git log -1 --format='%s')
 
-          cd "$GITHUB_WORKSPACE"
+            echo "Upstream commit : $UPSTREAM_SHA"
+            echo "Upstream date   : $UPSTREAM_DATE_UTC"
+            echo "Upstream message: $UPSTREAM_MESSAGE"
+
+            cd "$GITHUB_WORKSPACE"
+
+          else
+
+            echo "Upstream Gist unavailable. Entering preserve mode."
+
+          fi
 
           echo "=== Compare Python file ==="
 
@@ -89,11 +116,13 @@ jobs:
           # ==========================================================
           # 上游文件不存在
           #
-          # 原作者删除文件：
-          #     删除本地对应文件
+          # 原作者删除文件 / 改名 / 整个 Gist 被删：
+          #     保留本地对应文件，什么都不做。
+          #     （作者更新我更新，作者删除我保留 —— 这是本仓库
+          #     的既定逻辑，旧版在这里是跟随删除，已改正）
           #
           # 如果本地本来就没有：
-          #     不做任何操作
+          #     同样不做任何操作
           # ==========================================================
           else
 
@@ -101,27 +130,8 @@ jobs:
 
             if [ -f "$TARGET_FILE" ]; then
 
-              echo "=== Upstream file was deleted ==="
-              echo "Deleting local file: $TARGET_FILE"
-
-              rm "$TARGET_FILE"
-
-              git config user.name "github-actions[bot]"
-              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-              git add "$TARGET_FILE"
-
-              git commit \
-                -m "Sync deletion of check_cf_warp_endpoint.py from upstream Gist" \
-                -m "Upstream commit: $UPSTREAM_SHA" \
-                -m "Upstream date: $UPSTREAM_DATE_UTC" \
-                -m "Upstream message: $UPSTREAM_MESSAGE"
-
-              git push origin main
-
-              FILE_CHANGED=true
-
-              echo "=== Python file deletion synced ==="
+              echo "=== Preserving local file: $TARGET_FILE ==="
+              echo "Upstream deleted it; our copy stays."
 
             else
 
